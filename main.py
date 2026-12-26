@@ -4,6 +4,8 @@
 Writes the shipped picture to /output/entry.png. The gate allows a whole
 PNG or JPEG of at most 1 MiB at 1024x1024; the shipped file is
 JPEG-encoded so the detailed rug-level scene stays well under the cap.
+The JPEG check also proves completeness (SOI, EOI, start-of-scan, and
+in-bounds segment lengths), so a truncated picture cannot ship.
 """
 import os
 import struct
@@ -14,21 +16,34 @@ SIZE = 1024
 
 
 def jpeg_size(data):
+    # Stricter completeness: a whole JPEG starts with SOI, ends with EOI,
+    # carries a start-of-scan, and every header segment length must land
+    # inside the file. A truncated or padded file is rejected, not sized.
+    if len(data) < 4 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+        return None
+    dims = None
+    saw_scan = False
     i = 2
-    while i + 9 < len(data):
+    while i + 4 <= len(data):
         if data[i] != 0xFF:
-            i += 1
-            continue
+            return None  # header segments are contiguous until the scan
         marker = data[i + 1]
-        if marker in (0xC0, 0xC1, 0xC2):
-            height, width = struct.unpack(">HH", data[i + 5:i + 9])
-            return width, height
+        if marker == 0xDA:  # start of scan: entropy data follows to EOI
+            saw_scan = True
+            break
         if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD9:
             i += 2
             continue
         length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if length < 2 or i + 2 + length > len(data):
+            return None
+        if marker in (0xC0, 0xC1, 0xC2):
+            if length < 7:
+                return None
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            dims = (width, height)
         i += 2 + length
-    return None
+    return dims if saw_scan else None
 
 
 def png_size(data):
